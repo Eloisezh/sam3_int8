@@ -1,0 +1,26 @@
+# Python 3.10-3.12 (3.10 wheels checked, tests run on 3.12), NVIDIA GPU with CUDA 12.x. Needs git for the clip line.
+# CPU only: use https://download.pytorch.org/whl/cpu, torch==2.10.0+cpu, torchvision==0.25.0+cpu
+# and onnxruntime==1.23.2 instead of onnxruntime-gpu. Never install both onnxruntime packages.
+--extra-index-url https://download.pytorch.org/whl/cu126
+
+# Inference and quantization
+numpy==2.2.6
+onnx==1.20.1
+onnxruntime-gpu==1.23.2
+torch==2.10.0+cu126
+torchvision==0.25.0+cu126
+pillow==12.3.0
+
+# Text tokenizer: inference.py needs this fork, as OpenAI's clip has no callable tokenizer
+clip @ git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40
+
+# Evaluation, config and plots
+pycocotools==2.0.11
+pyyaml==6.0.3
+matplotlib==3.10.9
+
+# ONNX export
+ultralytics==8.4.46
+
+# Tests
+pytest

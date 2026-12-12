@@ -23,7 +23,11 @@ SAM3/
 │   ├── quantize.py           MatMul 动态 QUInt8 量化入口
 │   ├── yolo_seg_to_coco.py   YOLO 分割标注转换工具
 │   ├── api_for_usage.py      尚未接通的高层接口草稿
-│   └── ewq.py                权重评分与节点选择实验
+│   ├── ewq.py                EWQ 权重评分（block / layer / block_layer）
+│   ├── compare.py            压缩比到节点列表的选择
+│   ├── INT8.py               三个模块的校准与静态量化
+│   ├── plot_json.py          结果绘图
+│   └── q_all.py              EWQ 量化与评估的入口
 └── outputs/                  各次评估结果
 ```
 
@@ -37,7 +41,7 @@ SAM3/
 
 ## 2. 准备 Python 环境
 
-当前目录没有 `requirements.txt` 或环境锁定文件。Notebook 记录使用过 Python 3.10.21；已有评估记录使用过 `onnxruntime-gpu==1.23.2` 和 `pycocotools==2.0.8` / `2.0.11`，这些记录不是完整的可复现环境清单。
+依赖列在 `requirements.txt` 中（`pip install -r requirements.txt`）。Notebook 记录使用过 Python 3.10.21；已有评估记录使用过 `onnxruntime-gpu==1.23.2` 和 `pycocotools==2.0.8` / `2.0.11`，这些记录不是完整的可复现环境清单。
 
 优先使用已有 SAM3 环境。本机 Notebook 记录的解释器路径为：
 
@@ -204,6 +208,27 @@ python -m src.quantize `
 | 显存或内存不足 | 先用少量图片验证；大模型仍有单张图的内存峰值，减少图片总数不会降低该峰值 |
 | `SAM3(...).val(...)` 报错 | `api_for_usage.py` 尚未接通，应使用 `src.evaluate` |
 
-`api_for_usage.py` 引用了未定义的 `load_model`，且将导入的 `evaluate`、`quantize` 模块当作函数调用，目前不应作为使用入口。`ewq.py` 仍以 YOLO 卷积权重命名为筛选条件，默认模型也是 YOLO，尚未形成 SAM3 量化与评估的自动流程。
+`api_for_usage.py` 引用了未定义的 `load_model`，且将导入的 `evaluate`、`quantize` 模块当作函数调用，目前不应作为使用入口。SAM3 的 EWQ 量化与评估流程见第 8 节。
 
 建议按 `evaluate.py` → `inference.py` → `quantize.py` 的顺序阅读源码：先理解输入输出，再看文本推理过程，最后研究量化。本文编写时核对了源码和历史记录，未重新执行模型导出、推理或完整评估。
+
+## 8. EWQ 量化比例扫描
+
+按 EWQ 得分从低到高选择节点，在 0.1–0.9 的比例下做静态量化（QDQ，权重 QInt8，激活 QUInt16，per-channel），逐个评估并绘图。比例指被量化的权重参数占可量化参数的比例，由三个模块共同计算。`block` 是基准，`layer` 和 `block_layer` 使用 `block` 实际达到的比例，以便公平比较。
+
+先修改 `configs/run.yaml`，再用真实节点名检查 `block_regex`：
+
+```powershell
+python -m src.q_all -c configs/run.yaml --list-nodes
+```
+
+先做最小验证，确认通过后再运行全部比例：
+
+```powershell
+python -m src.q_all -c configs/run.yaml --modes block --ratios 0.1 --max-images 1
+python -m src.q_all -c configs/run.yaml
+```
+
+小规模验证后，把 `performance.json` 移走再运行全部比例，因为程序不会混用不同设置的结果。中断后重新运行同一命令会跳过已完成的节点列表。
+
+结果位于 `performance.json`、`configs.json`、`results/ewq_sweep.png`；每次运行的模型和评估结果分别位于 `q_models/` 和 `outputs/`。测试：`python -m pytest tests`。

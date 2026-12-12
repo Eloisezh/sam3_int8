@@ -1,0 +1,20 @@
+model_dir: "model/sam3_onnx"
+data: "data/coco.yaml"                  # keys: path, annotations, val
+calib_dir: "calibration_data"           # e.g. PhD-Project/calibration_data
+
+modules:
+  - sam3_vision_encoder
+  - sam3_text_encoder
+  - sam3_decoder_text
+
+modes: [block, layer, block_layer]      # the first is the baseline for the others
+score_op: "*"                           # "/" reproduces the existing YOLO behaviour
+step: 10                                # 0.1 to 0.9
+
+# Check against real names with: python -m src.q_all -c configs/run.yaml --list-nodes
+block_regex: '(?:blocks|layers)\.\d+'
+
+device: "cuda:0"                        # or "cpu"
+max_images: 100                         # null for the full dataset
+score_threshold: 0.25
+mask_threshold: 0.5

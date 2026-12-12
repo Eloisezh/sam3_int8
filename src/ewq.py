@@ -1,188 +1,189 @@
-#!/usr/bin/env python
-# coding: utf-8
+"""EWQ scoring for SAM3 ONNX modules, ported from PhD-Project/ewq.ipynb.
 
-# In[1]:
-
-
-import os
+The commented-out variants in the notebook are selected with mode:
+	layer        layer scores only
+	block        block scores only
+	block_layer  normalise both, then add
+"""
 import json
+import os
+
+import numpy as np
+import onnx
 import torch
 import torch.nn.functional as F
-import onnx
 from onnx import numpy_helper
-import numpy as np
+
+try:
+	from .compare import _getIdx
+except ImportError:
+	from compare import _getIdx
+
+
+### op type -> which inputs can hold the weight
+WEIGHT_INPUTS = {"Conv": (1,), "Gemm": (1,), "MatMul": (0, 1)}
+MIN_BLOCK_COVERAGE = 0.5
+
 
 def _weight_entropy(weight_matrix, epsilon=0.01):
-    w_flat = weight_matrix.view(-1).float()
-    size_w = w_flat.numel()
-    p = F.softmax(w_flat, dim=0)
-    entropy = -torch.sum(p * torch.log(p + epsilon)).item()
-    return entropy, size_w
-
-def _block_ewq_score(weight_list, epsilon=0.01):
-    total_weighted = 0.0
-    total_params = 0
-
-    for W in weight_list:
-        if isinstance(W, torch.nn.Parameter):
-            W = W.data
-        h_wi, size_wi = _weight_entropy(W, epsilon)
-        total_weighted += h_wi / size_wi
-        total_params += size_wi
-
-    if total_params > 0:
-        return total_weighted / total_params
-    return 0.0
+	w_flat = weight_matrix.view(-1).float()
+	size_w = w_flat.numel()
+	p = F.softmax(w_flat, dim=0)
+	entropy = -torch.sum(p * torch.log(p + epsilon)).item()
+	return entropy, size_w
 
 
-# In[2]:
+def _block_ewq_score(weight_list, epsilon=0.01, score_op="*"):
+	### "*": size-weighted mean (paper eq. 3.2). "/": existing YOLO behaviour.
+	total_weighted = 0.0
+	total_params = 0
+
+	for W in weight_list:
+		if isinstance(W, torch.nn.Parameter):
+			W = W.data
+		h_wi, size_wi = _weight_entropy(W, epsilon)
+		total_weighted += h_wi * size_wi if score_op == "*" else h_wi / size_wi
+		total_params += size_wi
+
+	if total_params > 0:
+		return total_weighted / total_params
+	return 0.0
 
 
 def _normalize_scores(scores):
-    arr = np.array(scores, dtype=np.float64)
-    min_val = arr.min()
-    max_val = arr.max()
-    normalized = (arr - min_val) / (max_val + 1e-8)
-    return normalized.tolist()
+	arr = np.array(scores, dtype=np.float64)
+	min_val = arr.min()
+	max_val = arr.max()
+	normalized = (arr - min_val) / (max_val + 1e-8)
+	return normalized.tolist()
 
 
-def _rank_layers(scores):
-    arr = np.array(scores)
-    ranked = np.argsort(arr).tolist()
-    return ranked
+def _normalize_dict(scores):
+	min_val = min(scores.values())
+	max_val = max(scores.values())
+
+	return {
+		k: (v - min_val) / (max_val + 1e-8)
+		for k, v in scores.items()
+	}
 
 
-def _build_output(metric_name, model_path, scores, extra=None):
-    model_name = os.path.basename(model_path.rstrip("/\\"))
-    num_layers = len(scores)
-    layer_labels = [f"layer_{i}" for i in range(1, num_layers + 1)]
-    layer_map = {label: float(s) for label, s in zip(layer_labels, scores)}
-    out = {
-        "metric": metric_name,
-        "model": model_name,
-        "num_layers": num_layers,
-        "layer_scores": layer_map,
-        "ranked_layers": _rank_layers(scores),
-        "scores": scores,
-    }
-    if extra:
-        out.update(extra)
-    return out
-
-def _get_sensitive_nodes():
-    nodes = []
-
-    return nodes
-
-def _save_output(output_dict, output_dir, metric_name, model_path):
-    model_name = os.path.basename(model_path.rstrip("/\\"))
-    os.makedirs(output_dir, exist_ok=True)
-    out_path = os.path.join(output_dir, f"{model_name}_{metric_name}.json")
-    with open(out_path, "w") as f:
-        json.dump(output_dict, f, indent=2)
-    return out_path
-
-
-# In[3]:
+def _rank_layers(scores, tiebreak=None):
+	### Lowest score first. Ties keep tiebreak order, then graph order, so runs repeat exactly.
+	arr = np.array(scores)
+	indices = np.arange(len(arr))
+	if tiebreak is None:
+		return np.lexsort((indices, arr)).tolist()
+	return np.lexsort((indices, np.array(tiebreak), arr)).tolist()
 
 
 class ewq():
-	def __init__(self, model_path="yolo26n-seg.onnx", target=0.35):
-		self.model_path = model_path
-		self.target = target
+	def __init__(self, model_dir, modules, mode="layer", score_op="*", block_regex=None):
+		if mode not in ("layer", "block", "block_layer"):
+			raise ValueError(f"Unknown mode: {mode}")
+		if score_op not in ("*", "/"):
+			raise ValueError(f"Unknown score_op: {score_op}")
+		if mode != "layer" and not block_regex:
+			raise ValueError(f"mode={mode} needs block_regex")
+		self.model_dir = model_dir
+		self.modules = modules
+		self.mode = mode
+		self.score_op = score_op
+		self.block_regex = block_regex
+		self.layer_names = []    # module::node
+		self.weight_keys = []    # (module, initializer), per node
+		self.weight_params = []  # size per node; 0 for further users of a shared weight
+		self.weights = {}        # (module, initializer) -> tensor
+		self.all_params = 0
 
 	def filter(self):
-		threshold = 1.0
-		layer_scores = []
-		layer_names = []
+		self._loadWeights()
+		if not self.layer_names:
+			raise RuntimeError(f"No quantizable weights found in {self.modules}")
 
-		model = onnx.load(self.model_path)
-		inits = {init.name: init for init in model.graph.initializer}  # Get the initializers of the original modelq
-		for init in model.graph.initializer:
-			if "weight" in init.name and "conv" in init.name:
-				# print("\n",init.name)
-				scores = []
-
-				layer_names.append(init.name)
-				total_params = 0
-				W_np = numpy_helper.to_array(inits[init.name])
-				weights = torch.from_numpy(W_np).float()
-				score = _block_ewq_score([weights])
-				# print(score)
-				layer_scores.append(score)
-				# print(layer_scores)
-
-		output_dir = "./results"
-		model_name = os.path.basename(self.model_path.rstrip("/"))
-		os.makedirs(output_dir, exist_ok=True)
-		out_file = os.path.join(output_dir, f"{model_name}_ewq.json")
-		result = {"scores": layer_scores, "layer_names": layer_names}
-		with open(out_file, "w") as f:
-			json.dump(result, f, indent=2)
-
-	    ### calculate scores
-		raw_scores = result.get("scores", [])
-		layer_names = result.get("layer_names", [])
-		# print(raw_scores)
-		# print(layer_names)
+		layer_scores = self._layerScores() if self.mode != "block" else None
+		block_scores = self._blockScores() if self.mode != "layer" else None
+		raw_scores = self._combineScores(layer_scores, block_scores)
 		raw_scores = _normalize_scores(raw_scores)
-		# print(raw_scores)
+		self._saveScores(raw_scores)
 
-		ranked_nodes = []
+		blocks = [_getIdx(name, self.block_regex) for name in self.layer_names]
+		order = {block: i for i, block in enumerate(dict.fromkeys(blocks))}
+		ranked = _rank_layers(raw_scores, [order[block] for block in blocks])
 
-		print(f"\n[*] Top-5 most sensitive layers (0-indexed):")
-		ranked = _rank_layers(raw_scores)
-		for rank, layer_idx in enumerate(ranked[:5]):
-			print(f"    Rank {rank + 1}: Layer {layer_names[layer_idx].replace('.weight', '')}  (score={raw_scores[layer_idx]:.6f})")
+		arr = [[self.layer_names[i], self.weight_params[i]] for i in ranked]
+		total_param = sum(self.weight_params)
+		print(f"[ewq:{self.mode}] {len(arr)} nodes, {total_param} params, "
+			f"{total_param / self.all_params:.1%} of all model params")
+		return arr, total_param
 
-		for rank, layer_idx in enumerate(ranked):
-			ranked_nodes.append(layer_names[layer_idx].replace('.weight', ''))
+	def _loadWeights(self):
+		self.layer_names, self.weight_keys, self.weight_params = [], [], []
+		self.weights, self.all_params = {}, 0
 
-		#### helper func
-		weight_params = []
-		total_param = sum(int(np.prod(init.dims)) for init in model.graph.initializer)
-		target_param = (1 - self.target) / 0.75 * total_param
+		for module in self.modules:
+			model = onnx.load(os.path.join(self.model_dir, f"{module}.onnx"))
+			inits = {init.name: init for init in model.graph.initializer}
+			self.all_params += sum(int(np.prod(init.dims)) for init in model.graph.initializer)
 
-		inits = {init.name: init for init in model.graph.initializer if "weight" in init.name and "conv" in init.name}
-		init_to_node = {}
-		for node in model.graph.node:
-			### init_to_node ref
-			init_to_node.update({inp: node.name for inp in node.input if inp in inits})
-			### store params per-node
-			n_params = sum(int(np.prod(inits[inp].dims)) for inp in node.input if inp in inits)
-			if n_params > 0:
-				weight_params.append((node.name, n_params))
-		#### end helper func
+			for node in model.graph.node:
+				for position in WEIGHT_INPUTS.get(node.op_type, ()):
+					if position >= len(node.input) or node.input[position] not in inits:
+						continue
+					init = inits[node.input[position]]
+					if len(init.dims) < 2:
+						continue
+					key = (module, init.name)
+					is_new = key not in self.weights
+					if is_new:
+						W_np = numpy_helper.to_array(init)
+						self.weights[key] = torch.from_numpy(np.array(W_np, dtype=np.float32))
+					self.layer_names.append(f"{module}::{node.name}")
+					self.weight_keys.append(key)
+					self.weight_params.append(self.weights[key].numel() if is_new else 0)
+					break
+			del model, inits
 
-		selected, acc = [], 0
-		for i in range(len(weight_params )):
-			name, w = weight_params[i]
-			selected.append(name)
-			acc += w
-			if acc >= target_param:
-				acc -= w
-				break
+		if len(set(self.layer_names)) != len(self.layer_names):
+			raise ValueError("Node names must be unique within a module to select them for quantization")
 
-		# print(acc)
-		# print(target_param)
-		# print(len(ranked_nodes))
-		# print(len(selected))
-		selected
-		print(len(selected))
-		print(acc)
-		return selected
+	def _layerScores(self):
+		return [_block_ewq_score([self.weights[key]], score_op=self.score_op) for key in self.weight_keys]
 
+	def _blockScores(self):
+		### Each node gets its block's score. Shared weights count once per block.
+		blocks = [_getIdx(name, self.block_regex) for name in self.layer_names]
 
-# In[4]:
+		matched = sum(w for name, block, w in zip(self.layer_names, blocks, self.weight_params) if block != name)
+		total = sum(self.weight_params)
+		if matched < MIN_BLOCK_COVERAGE * total:
+			sample = "\n  ".join(self.layer_names[:10])
+			raise ValueError(
+				f"block_regex {self.block_regex!r} matches only {matched / total:.1%} of params. "
+				f"Names may be anonymised, or the pattern needs changing. Example names:\n  {sample}")
+		print(f"[ewq:{self.mode}] block_regex covers {matched / total:.1%} of params; "
+			f"the rest are single-node blocks")
 
+		block_weights = {}
+		for block, key in zip(blocks, self.weight_keys):
+			block_weights.setdefault(block, {})[key] = self.weights[key]
+		scores = {block: _block_ewq_score(list(weights.values()), score_op=self.score_op)
+			for block, weights in block_weights.items()}
+		return {name: scores[block] for name, block in zip(self.layer_names, blocks)}
 
-if __name__ == '__main__':
-	ewq = ewq()
-	ewq.filter()	
+	def _combineScores(self, layer_scores, block_scores):
+		if self.mode == "layer":
+			return layer_scores
+		if self.mode == "block":
+			return [block_scores[name] for name in self.layer_names]
 
+		### block + layer: normalise before adding
+		layer_scores = _normalize_scores(layer_scores)
+		block_scores = _normalize_dict(block_scores)
+		return [score + block_scores[name] for name, score in zip(self.layer_names, layer_scores)]
 
-# In[ ]:
-
-
-
-
+	def _saveScores(self, scores):
+		os.makedirs("results", exist_ok=True)
+		out_file = os.path.join("results", f"sam3_ewq_{self.mode}.json")
+		with open(out_file, "w") as f:
+			json.dump({"score_op": self.score_op, "scores": scores, "layer_names": self.layer_names}, f, indent=2)
