@@ -1,8 +1,9 @@
 import json
-from importlib.metadata import version
 from pathlib import Path
 
 import onnx
+
+SUPPORTED_DYNAMIC_OP_TYPES = ("Conv", "MatMul")
 
 
 def partial_quantize_onnx(
@@ -11,8 +12,10 @@ def partial_quantize_onnx(
     *,
     nodes_to_quantize=None,
     nodes_to_exclude=None,
+    op_types_to_quantize=("MatMul",),
 ):
-    """Dynamically quantize constant MatMul weights in an ONNX model."""
+    """Dynamically quantize constant Conv and/or MatMul weights in an ONNX model."""
+    import onnxruntime
     from onnxruntime.quantization import quantize_dynamic, QuantType
 
     model_input = Path(model_input).resolve()
@@ -23,17 +26,35 @@ def partial_quantize_onnx(
     if model_input == model_output:
         raise ValueError("model_output must be different from model_input")
 
+    op_types = list(op_types_to_quantize)
+    unsupported = set(op_types) - set(SUPPORTED_DYNAMIC_OP_TYPES)
+    if unsupported:
+        raise ValueError(f"Unsupported dynamic operator types: {sorted(unsupported)}")
+    if not op_types:
+        raise ValueError("op_types_to_quantize must not be empty")
+
+    selected = None if nodes_to_quantize is None else list(nodes_to_quantize)
+    if selected:
+        source_model = onnx.load(str(model_input), load_external_data=False)
+        node_types = {node.name: node.op_type for node in source_model.graph.node}
+        missing = set(selected) - node_types.keys()
+        if missing:
+            raise ValueError(f"Selected nodes not found in model: {sorted(missing)}")
+        unsupported_nodes = {
+            name for name in selected if node_types[name] not in op_types
+        }
+        if unsupported_nodes:
+            raise ValueError(f"Selected nodes have unsupported operator types: {sorted(unsupported_nodes)}")
+
     model_output.parent.mkdir(parents=True, exist_ok=True)
 
-    # Both None and [] mean no node-name restriction in ORT:
-    # all eligible MatMul nodes are considered for quantization.
-    selected = None if nodes_to_quantize is None else list(nodes_to_quantize)
+    # Both None and [] mean no node-name restriction in ORT.
     excluded = list(nodes_to_exclude or [])
 
     quantize_dynamic(
         model_input=str(model_input),
         model_output=str(model_output),
-        op_types_to_quantize=["MatMul"],
+        op_types_to_quantize=op_types,
         nodes_to_quantize=selected,
         nodes_to_exclude=excluded,
         per_channel=False,
@@ -47,19 +68,34 @@ def partial_quantize_onnx(
 
     onnx.checker.check_model(str(model_output))
     quantized = onnx.load(str(model_output), load_external_data=False)
-    matmul_integer_count = sum(
-        node.op_type == "MatMulInteger" for node in quantized.graph.node
-    )
-    if selected is None and matmul_integer_count == 0:
-        raise RuntimeError("Quantization completed but produced no MatMulInteger nodes")
+    integer_op_types = {"Conv": "ConvInteger", "MatMul": "MatMulInteger"}
+    integer_op_counts = {
+        integer_op_types[op_type]: sum(
+            node.op_type == integer_op_types[op_type] for node in quantized.graph.node
+        )
+        for op_type in op_types
+    }
+    if not any(integer_op_counts.values()):
+        raise RuntimeError("Quantization completed but produced no dynamic integer operators")
+    if selected:
+        converted_names = {
+            node.name.removesuffix("_quant")
+            for node in quantized.graph.node
+            if node.op_type in integer_op_counts and node.name.endswith("_quant")
+        }
+        skipped = set(selected) - converted_names
+        if skipped:
+            raise RuntimeError(f"ONNX Runtime skipped selected nodes: {sorted(skipped)}")
 
     manifest = {
         "backend": "onnxruntime.quantize_dynamic",
-        "onnxruntime_version": version("onnxruntime"),
+        "onnxruntime_version": onnxruntime.__version__,
         "model_input": str(model_input),
         "model_output": str(model_output),
         "weight_type": "QUInt8",
-        "matmul_integer_count": matmul_integer_count,
+        "op_types_to_quantize": op_types,
+        "integer_op_counts": integer_op_counts,
+        "matmul_integer_count": integer_op_counts.get("MatMulInteger", 0),
         "nodes_to_quantize": selected,
         "nodes_to_exclude": excluded,
     }
@@ -72,7 +108,7 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Apply ONNX Runtime dynamic QUInt8 quantization to MatMul nodes."
+        description="Apply ONNX Runtime dynamic QUInt8 quantization to Conv/MatMul nodes."
     )
     parser.add_argument(
         "model_input",
@@ -86,6 +122,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--nodes-to-quantize", nargs="+")
     parser.add_argument("--nodes-to-exclude", nargs="*", default=[])
+    parser.add_argument("--op-types", nargs="+", choices=SUPPORTED_DYNAMIC_OP_TYPES, default=["MatMul"])
     args = parser.parse_args()
 
     result = partial_quantize_onnx(
@@ -93,5 +130,6 @@ if __name__ == "__main__":
         args.model_output,
         nodes_to_quantize=args.nodes_to_quantize,
         nodes_to_exclude=args.nodes_to_exclude,
+        op_types_to_quantize=args.op_types,
     )
     print(json.dumps(result, indent=2))

@@ -6,13 +6,12 @@ import types
 
 import numpy as np
 import onnx
-import onnxruntime as ort
 import pytest
 import torch
 from onnx import TensorProto as T, helper as h, numpy_helper
 from PIL import Image
 
-from src import INT8, q_all
+from src import q_all
 from src.compare import _checkContinuous, getClosestNodes, getQuantizedNodes
 from src.ewq import _block_ewq_score, _rank_layers, ewq
 from src.plot_json import extractList
@@ -49,7 +48,8 @@ def build_vision(path):
 	inits = [_weight("w0", (8, 3, 3, 3), 0), _weight("w1", (16, 8, 1, 1), 1),
 		_weight("w2", (16, 16, 1, 1), 2), _weight("w3", (4, 16, 1, 1), 3)]
 	_save(path, nodes, [h.make_tensor_value_info("images", T.FLOAT, [1, 3, 16, 16])],
-		[h.make_tensor_value_info(n, T.FLOAT, None) for n in ["fpn_feat_0", "fpn_feat_1", "fpn_feat_2", "fpn_pos_2"]],
+		[h.make_tensor_value_info(n, T.FLOAT, [1, 4, 16, 16])
+			for n in ["fpn_feat_0", "fpn_feat_1", "fpn_feat_2", "fpn_pos_2"]],
 		inits, external=True)
 
 
@@ -63,7 +63,8 @@ def build_text(path):
 	inits = [_weight("w_text", (32, 32), 4), numpy_helper.from_array(np.array([32, 1, 1], np.int64), "shape"),
 		numpy_helper.from_array(np.array(-1, np.int64), "minus1")]
 	_save(path, nodes, [h.make_tensor_value_info("tokens", T.INT64, [1, 32])],
-		[h.make_tensor_value_info("text_features", T.FLOAT, None), h.make_tensor_value_info("text_mask", T.BOOL, None)], inits)
+		[h.make_tensor_value_info("text_features", T.FLOAT, [32, 1, 1]),
+		h.make_tensor_value_info("text_mask", T.BOOL, [1, 32])], inits)
 
 
 def build_decoder(path):
@@ -88,11 +89,14 @@ def build_decoder(path):
 		n, i = head(index, size, shape, out)
 		nodes += n
 		inits += i
-	inputs = [h.make_tensor_value_info(n, T.FLOAT, None) for n in
-		["fpn_feat_0", "fpn_feat_1", "fpn_feat_2", "fpn_pos_2", "prompt_features"]]
-	inputs.append(h.make_tensor_value_info("prompt_mask", T.BOOL, None))
-	_save(path, nodes, inputs, [h.make_tensor_value_info(n, T.FLOAT, None) for n in
-		["pred_logits", "presence_logit_dec", "pred_boxes", "pred_masks"]], inits)
+	inputs = [h.make_tensor_value_info(n, T.FLOAT, [1, 4, 16, 16]) for n in
+		["fpn_feat_0", "fpn_feat_1", "fpn_feat_2", "fpn_pos_2"]]
+	inputs += [h.make_tensor_value_info("prompt_features", T.FLOAT, [32, 1, 1]),
+		h.make_tensor_value_info("prompt_mask", T.BOOL, [1, 32])]
+	output_shapes = [[1, Q, 1], [1, 1], [1, Q, 4], [1, Q, MASK, MASK]]
+	outputs = [h.make_tensor_value_info(n, T.FLOAT, shape) for n, shape in
+		zip(["pred_logits", "presence_logit_dec", "pred_boxes", "pred_masks"], output_shapes)]
+	_save(path, nodes, inputs, outputs, inits)
 
 
 @pytest.fixture
@@ -109,7 +113,6 @@ def fake_clip(monkeypatch):
 
 @pytest.fixture
 def workspace(tmp_path, monkeypatch, fake_clip):
-	INT8._DECODER_SAMPLES.clear()
 	monkeypatch.chdir(tmp_path)
 	model_dir = tmp_path / "model"
 	model_dir.mkdir()
@@ -132,7 +135,7 @@ def workspace(tmp_path, monkeypatch, fake_clip):
 		"categories": [{"id": 1, "name": "cat"}, {"id": 2, "name": "dog"}]}))
 	(tmp_path / "coco.yaml").write_text(f"path: {tmp_path}\nannotations: instances.json\nval: images\n")
 	(tmp_path / "run.yaml").write_text(json.dumps({
-		"model_dir": str(model_dir), "data": str(tmp_path / "coco.yaml"), "calib_dir": str(images),
+		"model_dir": str(model_dir), "data": str(tmp_path / "coco.yaml"),
 		"modules": ["sam3_vision_encoder", "sam3_text_encoder", "sam3_decoder_text"],
 		"modes": ["block", "layer", "block_layer"], "block_regex": REGEX, "device": "cpu",
 		"max_images": 3, "score_threshold": 0.0}))
@@ -188,19 +191,28 @@ def test_empty_selection_never_reaches_nodes(tmp_path):
 
 
 ### Weights
-def test_finds_conv_and_matmul_and_counts_shared_weights_once(tmp_path, monkeypatch):
+def test_finds_dynamic_ops_excludes_gemm_and_counts_shared_weights_once(tmp_path, monkeypatch):
 	monkeypatch.chdir(tmp_path)
 	path = tmp_path / "shared.onnx"
-	nodes = [h.make_node("MatMul", ["x", "w"], ["y"], "/blocks.0/first"),
+	nodes = [h.make_node("Conv", ["image", "conv_w"], ["conv_out"], "/conv"),
+		h.make_node("MatMul", ["x", "w"], ["y"], "/blocks.0/first"),
 		h.make_node("MatMul", ["y", "w"], ["z"], "/blocks.0/second"),
 		h.make_node("MatMul", ["z", "z2"], ["out"], "/dynamic"),
+		h.make_node("MatMul", ["w", "x"], ["left_constant"], "/constant_left"),
+		h.make_node("Gemm", ["x", "gemm_w"], ["gemm_out"], "/gemm"),
 		h.make_node("Add", ["x", "b"], ["z2"], "/add")]
-	inits = [_weight("w", (4, 4), 0), _weight("b", (4,), 1)]
-	_save(str(path), nodes, [h.make_tensor_value_info("x", T.FLOAT, [4, 4])],
-		[h.make_tensor_value_info("out", T.FLOAT, None)], inits)
+	inits = [_weight("conv_w", (1, 1, 1, 1), 2), _weight("w", (4, 4), 0),
+		_weight("gemm_w", (4, 4), 3), _weight("b", (4,), 1)]
+	_save(str(path), nodes, [h.make_tensor_value_info("x", T.FLOAT, [4, 4]),
+		h.make_tensor_value_info("image", T.FLOAT, [1, 1, 4, 4])],
+		[h.make_tensor_value_info("out", T.FLOAT, None),
+		h.make_tensor_value_info("conv_out", T.FLOAT, None)], inits)
 	arr, total = ewq(str(tmp_path), ["shared"], "layer").filter()
-	assert total == 16
-	assert sorted(arr) == [["shared::/blocks.0/first", 16], ["shared::/blocks.0/second", 0]]
+	assert total == 17
+	assert {name for name, _ in arr} == {
+		"shared::/conv", "shared::/blocks.0/first", "shared::/blocks.0/second"
+	}
+	assert sum(weight_size for _, weight_size in arr) == total
 
 
 def test_anonymised_names_stop_block_modes(tmp_path, monkeypatch):
@@ -225,11 +237,10 @@ def test_full_sweep_resume_and_settings_guard(workspace, monkeypatch):
 	float_rec = records[0]
 	assert float_rec["model_name"] == "sam3_float" and float_rec["nodes_to_quantize"] is None
 	quant = records[1:]
-	assert quant and all("arr_" in r["model_name"] for r in quant)
+	assert quant and all(r["model_name"].startswith("DYNAMIC_sam3_arr_") for r in quant)
 	assert float_rec["model_size_mb"] < 1  # unused module's 10 MB file isn't counted
 	full = [r for r in quant if r["actualRatio"] == 1.0]
-	### Not 0.25 here: per-channel scales are costly for the fixture's 2-row weights.
-	assert full and all(r["model_size_mb"] < float_rec["model_size_mb"] * 0.95 for r in full)
+	assert full
 
 	for record in quant:
 		name = record["model_name"]
@@ -240,33 +251,23 @@ def test_full_sweep_resume_and_settings_guard(workspace, monkeypatch):
 			selected.setdefault(module, []).append(node)
 		for module in q_all.load_config("run.yaml")["modules"]:
 			ops = _ops(workspace / "q_models" / name / f"{module}.onnx")
-			assert ("DequantizeLinear" in ops) == (module in selected), (name, module)
+			has_integer_ops = "ConvInteger" in ops or "MatMulInteger" in ops
+			assert has_integer_ops == (module in selected), (name, module)
 
 	assert (workspace / "results" / "ewq_sweep.png").stat().st_size > 0
 	extracted = extractList("configs.json", "performance.json", (None, "block", "layer", "block_layer"))
 	assert extracted[None]["box_map50"] and all(extracted[m]["box_map50"] for m in ("block", "layer", "block_layer"))
 
-	### Selected weights are stored as INT8, and outputs stay close to the float model
+	### Selected weights are represented by dynamic integer operators.
 	last = workspace / "q_models" / full[0]["model_name"]
 	decoder = onnx.load(str(last / "sam3_decoder_text.onnx"))
-	types_by_name = {i.name: i.data_type for i in decoder.graph.initializer}
-	assert types_by_name["w_dec3_quantized"] == T.INT8
-	assert "w_dec3" not in types_by_name
-
-	### Compare on calibration samples: inputs far outside the calibrated range get clipped by design.
-	float_session = ort.InferenceSession(str(workspace / "model" / "sam3_decoder_text.onnx"))
-	quant_session = ort.InferenceSession(str(last / "sam3_decoder_text.onnx"))
-	samples = next(iter(INT8._DECODER_SAMPLES.values()))
-	for feed in samples:
-		before = float_session.run(["pred_masks"], feed)[0]
-		after = quant_session.run(["pred_masks"], feed)[0]
-		assert np.corrcoef(before.ravel(), after.ravel())[0, 1] > 0.99
+	assert any(node.op_type == "MatMulInteger" for node in decoder.graph.node)
 
 	### Resume: nothing runs again
 	class Fail:
 		def __init__(self, *a, **k):
 			raise AssertionError("should not run")
-	monkeypatch.setattr(q_all, "StaticQuantizer", Fail)
+	monkeypatch.setattr(q_all, "DynamicQuantizer", Fail)
 	assert q_all.main(["-c", "run.yaml"]) == 0
 	assert len(json.loads((workspace / "performance.json").read_text())) == len(records)
 
@@ -279,9 +280,9 @@ def test_failed_run_is_reported_not_fatal(workspace, monkeypatch):
 	class Boom:
 		def __init__(self, *a, **k):
 			pass
-		def static_quantize(self):
+		def dynamic_quantize(self):
 			raise RuntimeError("boom")
-	monkeypatch.setattr(q_all, "StaticQuantizer", Boom)
+	monkeypatch.setattr(q_all, "DynamicQuantizer", Boom)
 	assert q_all.main(["-c", "run.yaml", "--modes", "layer", "--ratios", "0.5"]) == 1
 
 

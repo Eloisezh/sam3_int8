@@ -25,7 +25,7 @@ SAM3/
 │   ├── api_for_usage.py      尚未接通的高层接口草稿
 │   ├── ewq.py                EWQ 权重评分（block / layer / block_layer）
 │   ├── compare.py            压缩比到节点列表的选择
-│   ├── INT8.py               三个模块的校准与静态量化
+│   ├── INT8.py               多模块动态量化、COCO 评估与结果记录
 │   ├── plot_json.py          结果绘图
 │   └── q_all.py              EWQ 量化与评估的入口
 └── outputs/                  各次评估结果
@@ -93,7 +93,7 @@ python -m src.evaluate --help
 python -m src.evaluate `
   --model model/sam3_onnx `
   --annotations data/coco8-seg.json `
-  --image-dir D:/APP/datasets/coco8-seg/images `
+  --image-dir data/coco8-seg/images `
   --output-dir outputs/getting_started_1image `
   --device cuda:0 `
   --max-images 1
@@ -147,8 +147,8 @@ with SAM3ONNXInference("model/sam3_onnx", device="cuda:0") as engine:
 ```powershell
 python -m src.evaluate `
   --model model/sam3_onnx `
-  --annotations D:/APP/datasets/coco/annotations/instances_val2017.json `
-  --image-dir D:/APP/datasets/coco/images/val2017 `
+  --annotations data/coco2017/annotations/instances_val2017.json `
+  --image-dir data/coco2017/images/val2017 `
   --output-dir outputs/getting_started_coco100 `
   --device cuda:0 `
   --max-images 100
@@ -191,11 +191,11 @@ python -m src.quantize `
   model/quantization_trial/sam3_text_encoder_int8.onnx
 ```
 
-当前量化仅针对常量权重的 `MatMul`，使用动态 `QUInt8`，不需要校准数据。可通过 `--nodes-to-quantize` 或 `--nodes-to-exclude` 指定 ONNX 节点名。输出可能包括 `.onnx`、外部权重文件和 `.quantization.json`，移动模型时需要保留外部权重及其相对路径。
+默认量化常量权重 `MatMul`，使用动态 `QUInt8`，不需要校准数据。也可用 `--op-types Conv MatMul` 同时量化这两种算子，并通过 `--nodes-to-quantize` 或 `--nodes-to-exclude` 指定 ONNX 节点名。输出可能包括 `.onnx`、外部权重文件和 `.quantization.json`，移动模型时需要保留外部权重及其相对路径。
 
 量化单个模块不会自动构成完整的可评估模型目录。评估引擎要求目录内存在前述三个固定名称的模块；需要在单独目录中准备完整组合，并确认量化模块与所选 provider 兼容。默认量化目标 `sam3_prompt_encoder.onnx` 不在当前文本评估链路中，对它量化不会改变这条链路。
 
-源码目前用 `importlib.metadata.version("onnxruntime")` 写量化版本记录；若环境只安装 `onnxruntime-gpu`，可能在产物已生成后因找不到该发行包元数据而失败。这需要修正版本查询逻辑，不能仅凭文件存在认定整个量化步骤成功。
+量化版本记录从已导入的 ONNX Runtime 模块读取，因此 `onnxruntime-gpu` 环境也能记录版本。量化结束后仍应检查终端状态、manifest 和 ONNX 文件，不能仅凭文件存在认定成功。
 
 ## 7. 常见问题与阅读顺序
 
@@ -214,7 +214,7 @@ python -m src.quantize `
 
 ## 8. EWQ 量化比例扫描
 
-按 EWQ 得分从低到高选择节点，在 0.1–0.9 的比例下做静态量化（QDQ，权重 QInt8，激活 QUInt16，per-channel），逐个评估并绘图。比例指被量化的权重参数占可量化参数的比例，由三个模块共同计算。`block` 是基准，`layer` 和 `block_layer` 使用 `block` 实际达到的比例，以便公平比较。
+按 EWQ 得分从低到高选择节点，在 0.1–0.9 的比例下做 ONNX Runtime 动态量化（QUInt8 权重；激活在运行时动态量化），逐个评估并绘图，不需要校准数据。扫描只选择带常量权重的 `Conv` 和 `MatMul`；`Gemm` 不参与排名、节点选择或比例分母。比例指被动态量化的候选权重参数占 `Conv` 和 `MatMul` 可量化参数的比例，由三个模块共同计算。`block` 是基准，`layer` 和 `block_layer` 使用 `block` 实际达到的比例，以便公平比较。
 
 先修改 `configs/run.yaml`，再用真实节点名检查 `block_regex`：
 
@@ -229,6 +229,6 @@ python -m src.q_all -c configs/run.yaml --modes block --ratios 0.1 --max-images 
 python -m src.q_all -c configs/run.yaml
 ```
 
-小规模验证后，把 `performance.json` 移走再运行全部比例，因为程序不会混用不同设置的结果。中断后重新运行同一命令会跳过已完成的节点列表。
+小规模验证后，把 `performance.json` 移走再运行全部比例，因为程序不会混用不同设置的结果。切换过来的旧静态量化结果也不能与动态结果混在同一个文件中。中断后重新运行同一命令会跳过已完成的节点列表。
 
 结果位于 `performance.json`、`configs.json`、`results/ewq_sweep.png`；每次运行的模型和评估结果分别位于 `q_models/` 和 `outputs/`。测试：`python -m pytest tests`。

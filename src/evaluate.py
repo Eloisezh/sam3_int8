@@ -59,8 +59,8 @@ def score_predictions(gt_path: Path, paths: dict[str, Path]) -> dict:
 
 
 def evaluate_coco(model_dir="model/sam3_onnx",
-                  annotations="D:/APP/datasets/coco/annotations/instances_val2017.json",
-                  image_dir="D:/APP/datasets/coco/images/val2017",
+                  annotations="data/coco2017/annotations/instances_val2017.json",
+                  image_dir="data/coco2017/images/val2017",
                   output_dir="outputs/sam3_val", *, device="auto", score_threshold=0.25,
                   mask_threshold=0.5, max_images=None, query_batch_size=1) -> dict:
     """在 COCO 验证集上评估 SAM3 ONNX 模型，并用 pycocotools 计算检测与分割指标。
@@ -173,8 +173,8 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Evaluate direct ONNX Runtime SAM3 on COCO JSON.")
     parser.add_argument("--model", default="model/sam3_onnx")
     parser.add_argument("--annotations", type=Path,
-                        default=Path("D:/APP/datasets/coco/annotations/instances_val2017.json"))
-    parser.add_argument("--image-dir", type=Path, default=Path("D:/APP/datasets/coco/images/val2017"))
+                        default=Path("data/coco2017/annotations/instances_val2017.json"))
+    parser.add_argument("--image-dir", type=Path, default=Path("data/coco2017/images/val2017"))
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/sam3_val"))
     parser.add_argument("--device", default="auto")
     parser.add_argument("--score-threshold", type=float, default=0.25)

@@ -15,12 +15,12 @@ import yaml
 try:
 	from .compare import _getIdx, getQuantizedNodes
 	from .ewq import ewq
-	from .INT8 import StaticQuantizer
+	from .INT8 import DynamicQuantizer
 	from .plot_json import extractList, plot
 except ImportError:
 	from compare import _getIdx, getQuantizedNodes
 	from ewq import ewq
-	from INT8 import StaticQuantizer
+	from INT8 import DynamicQuantizer
 	from plot_json import extractList, plot
 
 PERFORMANCE = "performance.json"
@@ -89,7 +89,7 @@ def main(argv=None):
 		"max_images": args.max_images if args.max_images is not None else cfg.get("max_images"),
 	}
 	settings = {key: eval_options[key] for key in ("score_threshold", "mask_threshold", "max_images")}
-	settings["calib_dir"] = str(cfg["calib_dir"])
+	settings["quantization_method"] = "dynamic_conv_matmul_quint8"
 
 	if args.list_nodes:
 		arr, total_param = ewq(cfg["model_dir"], modules, "layer", cfg.get("score_op", "*"), block_regex).filter()
@@ -123,13 +123,13 @@ def main(argv=None):
 
 		print(f"[{index}/{len(NODES)}] {suffix}: {len(nodes_list)} nodes, actual ratio {actualRatio:.4f}")
 		try:
-			quantizer = StaticQuantizer(
-				cfg["model_dir"], cfg["data"], nodes_list, suffix, modules, cfg["calib_dir"],
+			quantizer = DynamicQuantizer(
+				cfg["model_dir"], cfg["data"], nodes_list, suffix, modules,
 				print_original=not _isDone(None, PERFORMANCE), print_quantized=True,
 				run_info={"arr_name": arr_name, "targetRatio": targetRatio, "actualRatio": actualRatio,
 					"eval_settings": settings},
 				**eval_options)
-			quantizer.static_quantize()
+			quantizer.dynamic_quantize()
 			results.append((suffix, "success"))
 		except Exception as error:
 			print(f"[error] {suffix}: {error}", file=sys.stderr)

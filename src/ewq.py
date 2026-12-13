@@ -20,8 +20,8 @@ except ImportError:
 	from compare import _getIdx
 
 
-### op type -> which inputs can hold the weight
-WEIGHT_INPUTS = {"Conv": (1,), "Gemm": (1,), "MatMul": (0, 1)}
+### Dynamic quantization supports these weighted operators in the sweep.
+WEIGHT_INPUTS = {"Conv": (1,), "MatMul": (1,)}
 MIN_BLOCK_COVERAGE = 0.5
 
 

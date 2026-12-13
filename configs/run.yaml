@@ -1,6 +1,5 @@
 model_dir: "model/sam3_onnx"
 data: "data/coco.yaml"                  # keys: path, annotations, val
-calib_dir: "calibration_data"           # e.g. PhD-Project/calibration_data
 
 modules:
   - sam3_vision_encoder
