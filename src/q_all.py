@@ -7,6 +7,7 @@ python -m src.q_all --config configs/run.yaml --modes block --ratios 0.1 --max-i
 import argparse
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -71,6 +72,8 @@ def parse_args(argv=None):
 	parser.add_argument("--ratios", nargs="+", type=float, default=None, help="Default: all of 0.1-0.9")
 	parser.add_argument("--max-images", type=int, default=None, help="Overrides max_images in the config")
 	parser.add_argument("--list-nodes", action="store_true", help="Print selectable nodes and their blocks, then stop")
+	parser.add_argument("--delete-models", action="store_true",
+		help="Delete each quantized model once its results are in performance.json")
 	return parser.parse_args(argv)
 
 
@@ -134,6 +137,9 @@ def main(argv=None):
 		except Exception as error:
 			print(f"[error] {suffix}: {error}", file=sys.stderr)
 			results.append((suffix, f"failed: {error}"))
+		finally:
+			if args.delete_models:
+				shutil.rmtree(os.path.join("q_models", f"DYNAMIC_sam3_{suffix}"), ignore_errors=True)
 
 	### 第四步：分析结果（绘图）
 	names = (None, *modes)

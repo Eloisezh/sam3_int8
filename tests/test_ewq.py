@@ -286,6 +286,34 @@ def test_failed_run_is_reported_not_fatal(workspace, monkeypatch):
 	assert q_all.main(["-c", "run.yaml", "--modes", "layer", "--ratios", "0.5"]) == 1
 
 
+def test_delete_models_after_results_are_recorded(workspace):
+	args = ["-c", "run.yaml", "--modes", "layer", "--ratios", "0.5"]
+	assert q_all.main([*args, "--delete-models"]) == 0
+	records = json.loads((workspace / "performance.json").read_text())
+	assert len(records) == 2 and all(r["model_size_mb"] > 0 for r in records)
+	assert not list((workspace / "q_models").iterdir())
+	for module in q_all.load_config("run.yaml")["modules"]:
+		assert (workspace / q_all.load_config("run.yaml")["model_dir"] / f"{module}.onnx").is_file()
+
+	### Off by default
+	(workspace / "performance.json").unlink()
+	assert q_all.main(args) == 0
+	assert len(list((workspace / "q_models").iterdir())) == 1
+
+
+def test_delete_models_removes_partial_model_after_failure(workspace, monkeypatch):
+	class Partial:
+		def __init__(self, model_dir, data, nodes, suffix, modules, **k):
+			self.path = workspace / "q_models" / f"DYNAMIC_sam3_{suffix}"
+		def dynamic_quantize(self):
+			self.path.mkdir(parents=True)
+			(self.path / "partial.onnx").touch()
+			raise RuntimeError("boom")
+	monkeypatch.setattr(q_all, "DynamicQuantizer", Partial)
+	assert q_all.main(["-c", "run.yaml", "--modes", "layer", "--ratios", "0.5", "--delete-models"]) == 1
+	assert not list((workspace / "q_models").iterdir())
+
+
 def test_list_nodes_prints_blocks_and_stops(workspace, capsys):
 	assert q_all.main(["-c", "run.yaml", "--list-nodes"]) == 0
 	out = capsys.readouterr().out
